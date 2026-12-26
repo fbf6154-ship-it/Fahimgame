@@ -35,6 +35,8 @@ server.on('upgrade',(req,sock)=>{const key=req.headers['sec-websocket-key'];if(!
      if(!players.has(id)&&players.size>=MAX)return close(4002);
      me={id,sock,g:m.g==='f'?'f':'m',sid:String(m.sid).slice(0,16),p:null};players.get(id)?.sock.destroy();players.set(id,me)})
     .catch(e=>{console.warn('auth failed:',e.message);if(!sock.destroyed)close(1013)})}continue}
+   if(m&&typeof m.c==='string'){const text=m.c.replace(/[\x00-\x1f]/g,' ').trim().slice(0,60),t=Date.now();
+    if(text&&t-(me.said||0)>=4800){me.said=t;const f=frame(1,Buffer.from(JSON.stringify({c:[me.id,text]})));for(const q of players.values())if(q!==me)q.sock.write(f)}continue}
    if(Array.isArray(m)&&(m.length===4||m.length===5)&&m.every(Number.isFinite))
     me.p=[m[0],Math.max(-90,Math.min(90,m[1])),Math.max(-90,Math.min(90,m[2])),Math.max(-7,Math.min(7,m[3])),Math.max(0,Math.min(3,m[4]|0))]}})});
 // প্রত্যেকে শুধু নিজের কাছের SHOW জনের খবর পায়
