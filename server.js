@@ -1,51 +1,83 @@
-// সাকুরা গলি — WebSocket সার্ভার (কোনো npm প্যাকেজ লাগে না)। চালানো: node server.js
-// api.php অ্যাকাউন্টের কাজ আগের মতোই করবে; এটা শুধু চলাফেরা আদান-প্রদান করে।
+// ব্যাটেল মোডের লাইভ সার্ভার (WebSocket)। কোনো বাড়তি প্যাকেজ লাগে না: node server.js
+// ঘর (ম্যাপ), সবার অবস্থান, আঘাত আর রাউন্ডের সময় এখানে থাকে; বট চালায় ঘরের একজনের ফোন (host)
 const http=require('http'),crypto=require('crypto');
 const PORT=process.env.PORT||8080;
-const MAX=+process.env.MAX||300,SHOW=32,TICK=125;
-const players=new Map();
-// লগইন যাচাই: সাইটের api.php কে জিজ্ঞেস করে
-const API=process.env.API||'https://agent-pay.fahimfaysal.shop/api.php';
-const known=new Map();
-async function auth(token){token=String(token);if(known.has(token))return known.get(token);
- const r=await fetch(API,{method:'POST',body:JSON.stringify({a:'get',token}),signal:AbortSignal.timeout(8000)});
- const j=await r.json();if(r.status===403&&j.e==='auth')return null;
- if(!r.ok||!j.me)throw Error('api '+r.status);
- if(known.size>5000)known.clear();known.set(token,j.me.id);return j.me.id}
+const ROOM_SIZE=50,MAX_ROOMS=40,BOTS=7,ROUND=270,TICK=50,MAX_CONN=600;
+// শুধু নিজের সাইট থেকে ঢুকতে দিতে চাইলে: ORIGIN=https://example.com
+const ORIGIN=process.env.ORIGIN||'';
+const rooms=new Map();let conns=0,ver=0;
+const now=()=>Date.now()/1000;
+
+const LIM=[[-100,100],[-5,40],[-100,100],[-7,7],[-2,2],[0,11],[0,100],[0,1e9],[0,1e9]];
+function clean(s){if(!Array.isArray(s)||s.length!==10)return null;const o=[];
+ for(let i=0;i<9;i++){const v=s[i];if(typeof v!=='number'||!Number.isFinite(v))return null;o.push(Math.round(Math.max(LIM[i][0],Math.min(LIM[i][1],v))*100)/100)}
+ o.push(/^([0-9a-f]{8}|bot[0-9])$/.test(s[9])?s[9]:'');return o}
+
+// ---- WebSocket ফ্রেম ----
 function frame(op,data){const n=data.length,h=n<126?Buffer.from([128|op,n]):n<65536?Buffer.from([128|op,126,n>>8,n&255]):null;
  if(h)return Buffer.concat([h,data]);const b=Buffer.alloc(10);b[0]=128|op;b[1]=127;b.writeBigUInt64BE(BigInt(n),2);return Buffer.concat([b,data])}
-const server=http.createServer((q,r)=>{r.end('ok '+players.size)});
-server.on('upgrade',(req,sock)=>{const key=req.headers['sec-websocket-key'];if(!key)return sock.destroy();
+const send=(c,obj)=>{if(!c.dead)c.sock.write(frame(1,Buffer.from(JSON.stringify(obj))))};
+function close(c){if(c.dead)return;c.dead=true;conns--;c.sock.destroy();leave(c)}
+function read(c,chunk){c.buf=Buffer.concat([c.buf,chunk]);if(c.buf.length>32768)return close(c);
+ while(c.buf.length>=2){const b=c.buf,fin=b[0]&128,op=b[0]&15,masked=b[1]&128;let n=b[1]&127,p=2;
+  if(n===126){if(b.length<4)return;n=b.readUInt16BE(2);p=4}else if(n===127)return close(c);
+  if(!masked||!fin||n>8000)return close(c);if(b.length<p+4+n)return;
+  const key=b.subarray(p,p+4),data=Buffer.from(b.subarray(p+4,p+4+n));for(let i=0;i<n;i++)data[i]^=key[i&3];
+  c.buf=b.subarray(p+4+n);c.seen=now();
+  if(op===8)return close(c);if(op===9)c.sock.write(frame(10,data));
+  else if(op===1){let m;try{m=JSON.parse(data.toString())}catch{return close(c)}if(m&&typeof m==='object')message(c,m);if(c.dead)return}}}
+
+// ---- ঘর ----
+function pick(want){const w=rooms.get(want);if(w&&w.p.size<ROOM_SIZE)return w;
+ // লোক আছে ও জায়গা আছে এমন প্রথম ঘর, না হলে নতুন
+ for(let i=1;i<=MAX_ROOMS;i++){const r=rooms.get(i);if(r&&r.p.size<ROOM_SIZE)return r}
+ for(let i=1;i<=MAX_ROOMS;i++)if(!rooms.has(i)){const r={no:i,t0:now(),p:new Map(),host:null,b:[],br:-1};rooms.set(i,r);return r}
+ return null}
+function leave(c){const r=c.room;if(!r)return;r.p.delete(c.id);c.room=null;if(!r.p.size)rooms.delete(r.no)}
+function elect(r){const h=r.p.get(r.host);if(h&&!h.bg)return;
+ let best=null;for(const c of r.p.values())if(!c.bg&&(!best||c.join<best.join))best=c;
+ r.host=best?best.id:(h?h.id:r.p.keys().next().value)}
+const roundOf=r=>Math.floor((now()-r.t0)/ROUND);
+function message(c,m){
+ // প্রতি সেকেন্ডে সর্বোচ্চ ৪০টা বার্তা
+ const t=now();if(t-c.win>1){c.win=t;c.count=0;c.hits=0}if(++c.count>40)return;
+ const s=clean(m.s);if(!s||!/^[0-9a-f]{8}$/.test(m.id))return;
+ if(!c.room){const r=pick(Number(m.r)||0);if(!r)return close(c);
+  const old=r.p.get(m.id);if(old){if(old.key!==m.key)return close(c);close(old)}
+  if(!rooms.has(r.no))rooms.set(r.no,r);
+  c.id=m.id;c.key=String(m.key||'').slice(0,40);c.room=r;c.join=t;r.p.set(c.id,c)}
+ if(m.id!==c.id)return;const r=c.room;
+ c.g=m.g==='f'?'f':'m';c.bg=!!m.bg;
+ const sig=s.join()+c.g;if(sig!==c.sig){c.sig=sig;c.s=s;c.v=++ver;c.st=t}
+ elect(r);const host=r.host===c.id,round=roundOf(r);
+ if(host&&Array.isArray(m.b)&&m.br===round){if(r.br!==round){r.br=round;r.b=[]}
+  m.b.slice(0,BOTS).forEach((x,i)=>{const q=clean(x);if(!q)return;const k=q.join(),o=r.b[i];if(!o||o.k!==k)r.b[i]={k,s:q,v:++ver,st:t}})}
+ // আঘাত সাথে সাথে পৌঁছে যায়: [কাকে, কত, কোন বট মেরেছে]
+ for(const h of Array.isArray(m.hits)?m.hits.slice(0,24):[]){
+  if(!Array.isArray(h)||typeof h[1]!=='number'||++c.hits>(host?60:15))continue;
+  const to=String(h[0]),dmg=Math.max(1,Math.min(80,Math.round(h[1]))),from=host&&/^bot[0-9]$/.test(h[2])?h[2]:c.id;
+  if(/^bot[0-9]$/.test(to)){const o=r.p.get(r.host);if(!host&&o)send(o,{hits:[[from,dmg,to]]})}
+  else{const o=r.p.get(to);if(o&&o!==c)send(o,{hits:[[from,dmg]]})}}}
+
+// ---- সময়মতো সবাইকে পাঠানো: শুধু যা বদলেছে ----
+function tick(r){const t=now(),round=roundOf(r),rt=(t-r.t0)%ROUND,seed=(Math.floor(r.t0)+round*7919)%1000000,ids=[...r.p.keys()];
+ // ঘরে লোক বেশি হলে একটু কম ঘনঘন
+ r.skip=(r.skip||0)+1;if(r.p.size>24&&r.skip%2)return;
+ for(const c of r.p.values()){
+  if(c.sock.writableLength>262144){if(c.sock.writableLength>2e6)close(c);continue}
+  const host=r.host===c.id,o=[],b=[];
+  for(const q of r.p.values()){if(q===c||!q.s||c.sent.get(q.id)===q.v)continue;c.sent.set(q.id,q.v);o.push({id:q.id,g:q.g,s:q.s,st:q.st})}
+  if(!host&&r.br===round)r.b.forEach((q,i)=>{if(q&&c.sent.get('bot'+i)!==q.v){c.sent.set('bot'+i,q.v);b.push([i,q.s,q.st])}});
+  // কিছু না বদলালে মাঝে মাঝে শুধু সময়
+  const key=ids.join()+host+round;if(!o.length&&!b.length&&key===c.key2&&t-c.last<.25)continue;
+  c.key2=key;c.last=t;
+  send(c,{r:r.no,host,round,rt:Math.round(rt*100)/100,seed,now:t,ids:ids.filter(i=>i!==c.id),o,b})}}
+setInterval(()=>{const t=now();for(const r of[...rooms.values()]){for(const c of[...r.p.values()])if(t-c.seen>12)close(c);if(r.p.size){elect(r);tick(r)}}},TICK);
+
+const server=http.createServer((q,res)=>{res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8'});let n=0;for(const r of rooms.values())n+=r.p.size;res.end('love-lobby battle: '+rooms.size+' rooms, '+n+' players\n')});
+server.on('upgrade',(q,sock)=>{const key=q.headers['sec-websocket-key'];
+ if(!key||conns>=MAX_CONN||ORIGIN&&q.headers.origin!==ORIGIN){sock.destroy();return}
  sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+crypto.createHash('sha1').update(key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')+'\r\n\r\n');
- sock.setNoDelay(true);sock.setTimeout(30000,()=>sock.destroy());
- let buf=Buffer.alloc(0),me=null,busy=false;
- const close=code=>{sock.end(frame(8,Buffer.from([code>>8,code&255])))};
- const leave=()=>{if(me&&players.get(me.id)===me)players.delete(me.id);me=null};
- sock.on('close',leave);sock.on('error',()=>sock.destroy());
- sock.on('data',d=>{buf=Buffer.concat([buf,d]);
-  while(buf.length>=6){const op=buf[0]&15;let n=buf[1]&127,at=2;
-   if(!(buf[1]&128)||n===127)return sock.destroy();
-   if(n===126){n=buf.readUInt16BE(2);at=4}
-   if(n>2000)return sock.destroy();if(buf.length<at+4+n)return;
-   const mask=buf.subarray(at,at+4),body=Buffer.from(buf.subarray(at+4,at+4+n));for(let i=0;i<n;i++)body[i]^=mask[i&3];
-   buf=buf.subarray(at+4+n);
-   if(op===8)return sock.end();if(op===9){sock.write(frame(10,body));continue}if(op!==1)continue;
-   let m;try{m=JSON.parse(body)}catch{return sock.destroy()}
-   if(!me){if(!busy){busy=true;auth(m?.token).then(id=>{if(sock.destroyed)return;if(!id)return close(4001);
-     if(!players.has(id)&&players.size>=MAX)return close(4002);
-     me={id,sock,g:m.g==='f'?'f':'m',sid:String(m.sid).slice(0,16),p:null};players.get(id)?.sock.destroy();players.set(id,me)})
-    .catch(e=>{console.warn('auth failed:',e.message);if(!sock.destroyed)close(1013)})}continue}
-   if(m&&typeof m.c==='string'){const text=m.c.replace(/[\x00-\x1f]/g,' ').trim().slice(0,60),t=Date.now();
-    if(text&&t-(me.said||0)>=4800){me.said=t;const f=frame(1,Buffer.from(JSON.stringify({c:[me.id,text]})));for(const q of players.values())if(q!==me)q.sock.write(f)}continue}
-   if(Array.isArray(m)&&(m.length===4||m.length===5)&&m.every(Number.isFinite))
-    me.p=[m[0],Math.max(-90,Math.min(90,m[1])),Math.max(-90,Math.min(90,m[2])),Math.max(-7,Math.min(7,m[3])),Math.max(0,Math.min(3,m[4]|0))]}})});
-// প্রত্যেকে শুধু নিজের কাছের SHOW জনের খবর পায়
-setInterval(()=>{const all=[...players.values()].filter(p=>p.p);
- for(const me of players.values()){if(me.sock.writableLength>65536)continue; // ধীর নেটওয়ার্ক: এই দফা বাদ
-  const x=me.p?me.p[1]:0,z=me.p?me.p[2]:40,list=[];
-  for(const q of all)if(q!==me)list.push([(q.p[1]-x)**2+(q.p[2]-z)**2,q]);
-  if(list.length>SHOW){list.sort((a,b)=>a[0]-b[0]);list.length=SHOW}
-  const out=JSON.stringify({n:players.size,o:list.map(([,q])=>[q.id,q.g,q.sid,...q.p])}),t=Date.now();
-  if(out===me.last&&t-me.at<1000)continue;me.last=out;me.at=t; // কিছু না বদলালে ডাটা বাঁচে
-  me.sock.write(frame(1,Buffer.from(out)))}},TICK);
-server.listen(PORT,()=>console.log('sakura ws on',PORT));
+ conns++;sock.setNoDelay(true);const c={sock,buf:Buffer.alloc(0),seen:now(),win:0,count:0,hits:0,sent:new Map(),last:0,room:null};
+ sock.on('data',d=>{try{read(c,d)}catch(e){console.error(e);close(c)}});sock.on('error',()=>close(c));sock.on('close',()=>close(c))});
+server.listen(PORT,()=>console.log('battle server on',PORT));
