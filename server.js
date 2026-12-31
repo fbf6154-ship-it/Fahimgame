@@ -2,7 +2,7 @@
 // ঘর (ম্যাপ), সবার অবস্থান, আঘাত আর রাউন্ডের সময় এখানে থাকে; বট চালায় ঘরের একজনের ফোন (host)
 const http=require('http'),crypto=require('crypto');
 const PORT=process.env.PORT||8080;
-const ROOM_SIZE=50,MAX_ROOMS=40,BOTS=7,ROUND=270,TICK=50,MAX_CONN=600;
+const ROOM_SIZE=50,MAX_ROOMS=40,BOTS=7,JOIN=150,TICK=50,MAX_CONN=600;
 // শুধু নিজের সাইট থেকে ঢুকতে দিতে চাইলে: ORIGIN=https://example.com
 const ORIGIN=process.env.ORIGIN||'';
 const rooms=new Map();let conns=0,ver=0;
@@ -28,28 +28,29 @@ function read(c,chunk){c.buf=Buffer.concat([c.buf,chunk]);if(c.buf.length>32768)
   else if(op===1){let m;try{m=JSON.parse(data.toString())}catch{return close(c)}if(m&&typeof m==='object')message(c,m);if(c.dead)return}}}
 
 // ---- ঘর ----
-function pick(want){const w=rooms.get(want);if(w&&w.p.size<ROOM_SIZE)return w;
- // লোক আছে ও জায়গা আছে এমন প্রথম ঘর, না হলে নতুন
- for(let i=1;i<=MAX_ROOMS;i++){const r=rooms.get(i);if(r&&r.p.size<ROOM_SIZE)return r}
- for(let i=1;i<=MAX_ROOMS;i++)if(!rooms.has(i)){const r={no:i,t0:now(),p:new Map(),host:null,b:[],br:-1};rooms.set(i,r);return r}
+// ঘর = একটা ম্যাচ। ম্যাচ শেষ হয়ে গেলে বা অনেক দেরি হলে নতুন কাউকে সেখানে পাঠানো হয় না
+const open=r=>r.p.size<ROOM_SIZE&&!r.done&&now()-r.t0<JOIN&&[...r.p.values()].some(c=>c.s&&c.s[6]>0);
+function pick(want,skip){const w=rooms.get(want);if(w&&w.p.size<ROOM_SIZE)return w;   // সংযোগ কেটে ফিরলে আগের ম্যাচে
+ for(let i=1;i<=MAX_ROOMS;i++){const r=rooms.get(i);if(r&&i!==skip&&open(r))return r}
+ for(let i=1;i<=MAX_ROOMS;i++)if(!rooms.has(i)){const r={no:i,t0:now(),p:new Map(),host:null,b:[],br:-1,done:false};rooms.set(i,r);return r}
  return null}
 function leave(c){const r=c.room;if(!r)return;r.p.delete(c.id);c.room=null;if(!r.p.size)rooms.delete(r.no)}
 function elect(r){const h=r.p.get(r.host);if(h&&!h.bg)return;
  let best=null;for(const c of r.p.values())if(!c.bg&&(!best||c.join<best.join))best=c;
  r.host=best?best.id:(h?h.id:r.p.keys().next().value)}
-const roundOf=r=>Math.floor((now()-r.t0)/ROUND);
 function message(c,m){
  // প্রতি সেকেন্ডে সর্বোচ্চ ৪০টা বার্তা
  const t=now();if(t-c.win>1){c.win=t;c.count=0;c.hits=0}if(++c.count>40)return;
  const s=clean(m.s);if(!s||!/^[0-9a-f]{8}$/.test(m.id))return;
- if(!c.room){const r=pick(Number(m.r)||0);if(!r)return close(c);
+ if(!c.room){const r=pick(Number(m.r)||0,Number(m.x)||0);if(!r)return close(c);
   const old=r.p.get(m.id);if(old){if(old.key!==m.key)return close(c);close(old)}
   if(!rooms.has(r.no))rooms.set(r.no,r);
   c.id=m.id;c.key=String(m.key||'').slice(0,40);c.room=r;c.join=t;r.p.set(c.id,c)}
  if(m.id!==c.id)return;const r=c.room;
  c.g=m.g==='f'?'f':'m';c.bg=!!m.bg;
  const sig=s.join()+c.g;if(sig!==c.sig){c.sig=sig;c.s=s;c.v=++ver;c.st=t}
- elect(r);const host=r.host===c.id,round=roundOf(r);
+ elect(r);const host=r.host===c.id,round=0;
+ if(host&&m.end&&t-r.t0>5)r.done=true;
  if(host&&Array.isArray(m.b)&&m.br===round){if(r.br!==round){r.br=round;r.b=[]}
   m.b.slice(0,BOTS).forEach((x,i)=>{const q=clean(x);if(!q)return;const k=q.join(),o=r.b[i];if(!o||o.k!==k)r.b[i]={k,s:q,v:++ver,st:t}})}
  // আঘাত সাথে সাথে পৌঁছে যায়: [কাকে, কত, কোন বট মেরেছে]
@@ -60,7 +61,7 @@ function message(c,m){
   else{const o=r.p.get(to);if(o&&o!==c)send(o,{hits:[[from,dmg]]})}}}
 
 // ---- সময়মতো সবাইকে পাঠানো: শুধু যা বদলেছে ----
-function tick(r){const t=now(),round=roundOf(r),rt=(t-r.t0)%ROUND,seed=(Math.floor(r.t0)+round*7919)%1000000,ids=[...r.p.keys()];
+function tick(r){const t=now(),round=0,rt=t-r.t0,seed=Math.floor(r.t0*7)%1000000,ids=[...r.p.keys()];
  // ঘরে লোক বেশি হলে একটু কম ঘনঘন
  r.skip=(r.skip||0)+1;if(r.p.size>24&&r.skip%2)return;
  for(const c of r.p.values()){
